@@ -1,0 +1,265 @@
+
+import { query } from '@anthropic-ai/claude-agent-sdk';
+import type { Options } from '@anthropic-ai/claude-agent-sdk';
+
+import {
+  ReviewReport,
+  ReviewReportSchema,
+  ReviewReportJSONSchema
+} from './types/report-types';
+
+import { buildOrchestratorPrompt } from './prompts/index';
+
+import {
+  codeQualityAnalyzer,
+  testCoverageAnalyzer,
+  refactoringSuggester
+} from './agents/index';
+
+import {
+  withTimeout,
+  withRetry,
+  ReviewError,
+  ErrorCodes
+} from './utils/error-handler';
+
+import { logger } from './utils/logger';
+import { mcpServersConfig } from './config/mcp.config';
+
+/**
+ * Orchestrator configuration options
+ */
+export interface OrchestratorOptions {
+  timeoutMs?: number;
+  maxRetries?: number;
+  model?: string;
+}
+
+/**
+ * Main Code Review Orchestrator
+ *
+ * Coordinates subagents to analyze pull requests
+ * and generate comprehensive review reports.
+ */
+export class CodeReviewOrchestrator {
+  private timeoutMs: number;
+  private maxRetries: number;
+  private model: string;
+
+  constructor(options: OrchestratorOptions = {}) {
+    this.timeoutMs = options.timeoutMs ?? 300000;
+    this.maxRetries = options.maxRetries ?? 1;
+    this.model =
+      options.model ||
+      process.env.ANTHROPIC_MODEL ||
+      'claude-sonnet-4-5-20250929';
+  }
+
+  /**
+   * Review a pull request using parallel subagent analysis
+   */
+  async reviewPullRequest(
+    owner: string,
+    repo: string,
+    prNumber: number
+  ): Promise<ReviewReport> {
+    const startTime = Date.now();
+
+    try {
+      logger.info(
+        `Starting review for ${owner}/${repo}#${prNumber}`
+      );
+
+      const orchestratorPrompt = buildOrchestratorPrompt(
+        owner,
+        repo,
+        prNumber
+      );
+
+      // Apply retry logic with exponential backoff for transient failures
+      const report = await withRetry(
+        () => this.executeOrchestratorQuery(
+          owner,
+          repo,
+          prNumber,
+          orchestratorPrompt
+        ),
+        this.maxRetries,
+        5000 // 5 second base delay for exponential backoff
+      );
+
+      const duration = Date.now() - startTime;
+
+      logger.info(`Review completed in ${duration}ms`);
+
+      return report;
+
+    } catch (error) {
+      logger.error('Orchestrator error:', error);
+      throw error;
+    }
+  }
+
+  /**
+   * Execute the orchestrator query with timeout protection and AbortController
+   */
+
+private async executeOrchestratorQuery(
+  owner: string,
+  repo: string,
+  prNumber: number,
+  prompt: string
+): Promise<ReviewReport> {
+  // Create AbortController for this query attempt
+  // When timeout fires, it will abort the SDK query to prevent resource waste
+  const abortController = new AbortController();
+
+  return withTimeout(
+    async () => {
+      const sdkOptions: Options = {
+        model: this.model,
+        cwd: process.env.PROJECT_ROOT || process.cwd(),
+        settingSources: ['project'],
+
+        tools: [
+          'Task',
+          'Read',
+          'Grep',
+          'Glob',
+          'Skill'
+        ],
+
+        mcpServers: mcpServersConfig,
+
+        agents: {
+          'code-quality-analyzer': codeQualityAnalyzer,
+          'test-coverage-analyzer': testCoverageAnalyzer,
+          'refactoring-suggester': refactoringSuggester
+        },
+
+        allowedTools: [
+          'Task',
+          'Read',
+          'Grep',
+          'Glob',
+          'Skill',
+          'mcp__github__get_pull_request',
+          'mcp__github__get_pull_request_files',
+          'mcp__eslint__lint_file',
+          'mcp__eslint__lint_text',
+          'mcp__eslint__get_eslint_config'
+        ],
+
+        outputFormat: {
+          type: 'json_schema',
+          schema: ReviewReportJSONSchema
+        },
+
+        // Pass AbortController to SDK so it can be cancelled on timeout
+        abortController
+      };
+
+      let structuredOutput: unknown = null;
+      let resultMessage = '';
+
+      logger.info(
+        `Starting review for ${owner}/${repo} PR #${prNumber}`
+      );
+
+      try {
+        for await (
+          const result of query({
+            prompt,
+            options: sdkOptions
+          })
+        ) {
+          if (result.type === 'assistant') {
+            for (const block of result.message.content) {
+              if (block.type === 'text') {
+                resultMessage += block.text + '\n';
+              }
+            }
+
+            logger.debug('Received assistant message');
+          }
+
+          if (result.type === 'result') {
+            if (
+              result.subtype !== 'success' ||
+              result.is_error
+            ) {
+              const errors =
+                'errors' in result ? result.errors : [];
+
+              throw new ReviewError(
+                `Claude SDK execution failed: ${result.subtype}`,
+                ErrorCodes.STRUCTURED_OUTPUT_FAILED,
+                { errors }
+              );
+            }
+
+            structuredOutput =
+              result.structured_output ?? null;
+
+            if (!structuredOutput && result.result) {
+              resultMessage += result.result;
+            }
+
+            logger.info(
+              `SDK completed in ${result.duration_ms}ms`
+            );
+          }
+        }
+      } finally {
+        // Ensure abort signal is sent to SDK, triggering cleanup
+        // This is critical for cancellation if timeout or other error occurred
+        abortController.abort();
+      }
+
+      // Fallback: parse JSON if structured output is unavailable.
+      if (!structuredOutput && resultMessage.trim()) {
+        try {
+          const jsonMatch = resultMessage.match(
+            /\{[\s\S]*\}/
+          );
+
+          if (jsonMatch) {
+            structuredOutput = JSON.parse(jsonMatch[0]);
+          }
+        } catch (error) {
+          logger.error('Failed to parse assistant JSON:', error);
+        }
+      }
+
+      if (!structuredOutput) {
+        throw new ReviewError(
+          'No structured output received from orchestrator',
+          ErrorCodes.STRUCTURED_OUTPUT_FAILED,
+          { resultMessage }
+        );
+      }
+
+      // Validate the generated report.
+      const validated =
+        ReviewReportSchema.safeParse(structuredOutput);
+
+      if (!validated.success) {
+        throw new ReviewError(
+          'Invalid review report structure',
+          ErrorCodes.STRUCTURED_OUTPUT_FAILED,
+          {
+            validationErrors: validated.error.issues
+          }
+        );
+      }
+
+      logger.info('Review report validated successfully');
+
+      return validated.data;
+    },
+    this.timeoutMs,
+    'Code review orchestrator timed out',
+    abortController // Pass controller to timeout so it can abort on timeout
+  );
+}
+}
