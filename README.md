@@ -82,6 +82,22 @@ cd project/starter
 cp .env.example .env
 ```
 
+## ESLint MCP Integration
+
+The project integrates the ESLint MCP server using the Model Context Protocol (MCP) to provide automated static code analysis during code reviews.
+
+**ESLint MCP tools:**
+
+- `lint_file` – Analyzes individual source files and reports lint violations.
+- `lint_text` – Analyzes code snippets for potential issues.
+- `get_eslint_config` – Retrieves the active ESLint configuration.
+
+The ESLint MCP server is configured through `src/config/mcp.config.ts` and its review tools are explicitly included in the Claude Agent SDK `allowedTools` configuration.
+
+The Code Quality Analyzer can use ESLint analysis to identify code-quality issues, coding-standard violations and potential improvements.
+
+The integration uses the stdio transport and launches the ESLint MCP server through `npx @eslint/mcp@latest`.
+
 **Local Setup:**
 
 ```bash
